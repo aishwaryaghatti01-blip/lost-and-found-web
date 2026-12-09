@@ -1,0 +1,87 @@
+/* Load Tailwind CSS v4 core utility engine and design tokens */
+@import "tailwindcss";
+/* Import Leaflet's required map tile, marker, and control stylesheet */
+@import "leaflet/dist/leaflet.css";
+
+/* Define base element defaults inside Tailwind's base cascade layer */
+@layer base {
+  /* Apply default page background, text color, typography, and zeroed margins to the document body */
+  body {
+    /* Light slate background (#f8fafc) for clean, high-contrast card separation */
+    background-color: #f8fafc;
+    /* Deep slate text (#0f172a) for accessible primary copy */
+    color: #0f172a;
+    /* System UI font fallback stack paired with Plus Jakarta Sans from index.html */
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    /* Enable subpixel antialiasing on WebKit/Blink browsers for crisp typography */
+    -webkit-font-smoothing: antialiased;
+    /* Enable grayscale font smoothing on macOS Firefox */
+    -moz-osx-font-smoothing: grayscale;
+    /* Remove default browser outer body margin */
+    margin: 0;
+    /* Remove default browser inner body padding */
+    padding: 0;
+  }
+}
+
+/* Override Leaflet container dimensions so the interactive map fills its wrapper */
+.leaflet-container {
+  /* Stretch map container to 100% of parent width */
+  width: 100%;
+  /* Stretch map container to 100% of parent height */
+  height: 100%;
+  /* Round corners to match Tailwind's rounded-xl utility */
+  border-radius: 0.75rem;
+  /* Keep map panes below sticky headers (z-40) and modals (z-50) */
+  z-index: 5;
+}
+
+/* Define keyframe animation for pulsing radar rings around selected map pins */
+@keyframes pulse-ring {
+  /* Start slightly compact and mostly opaque */
+  0% {
+    transform: scale(0.95);
+    opacity: 0.8;
+  }
+  /* Expand outward to 1.4x size while fading opacity at midpoint */
+  50% {
+    transform: scale(1.4);
+    opacity: 0.3;
+  }
+  /* Return smoothly to starting scale and opacity for seamless looping */
+  100% {
+    transform: scale(0.95);
+    opacity: 0.8;
+  }
+}
+
+/* Utility class applying the infinite 2.5-second radar pulse animation */
+.radar-pulse {
+  /* Run pulse-ring continuously with a smooth cubic-bezier easing curve */
+  animation: pulse-ring 2.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Customize scrollbar track dimensions for overflow containers */
+.custom-scrollbar::-webkit-scrollbar {
+  /* Narrow vertical scrollbar width */
+  width: 6px;
+  /* Narrow horizontal scrollbar height */
+  height: 6px;
+}
+/* Keep scrollbar track background invisible */
+.custom-scrollbar::-webkit-scrollbar-track {
+  /* Transparent track blends cleanly with card surfaces */
+  background: transparent;
+}
+/* Style the draggable scrollbar thumb */
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  /* Soft slate thumb color */
+  background: #cbd5e1;
+  /* Fully pill-shaped scrollbar thumb */
+  border-radius: 9999px;
+}
+/* Darken scrollbar thumb slightly on hover for visual feedback */
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  /* Medium slate highlight on pointer hover */
+  background: #94a3b8;
+}

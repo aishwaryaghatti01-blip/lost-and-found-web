@@ -1,11 +1,13 @@
-// Import React and hooks for DOM refs, map lifecycle effects, and local filter state
+// Import React and hooks for key detection and provider state
 import React, { useEffect, useRef, useState } from 'react';
-// Import Leaflet geospatial mapping library
-import L from 'leaflet';
 // Import Item and MatchResult TypeScript interfaces
 import { Item, MatchResult } from '../types';
 // Import UI icons for floating map controls
-import { Filter, Layers, Navigation, Sparkles, MapPin } from 'lucide-react';
+import { Filter, Navigation, Sparkles, MapPin, Loader2, TriangleAlert } from 'lucide-react';
+// Import the Google Maps script loader and the OpenStreetMap fallback view
+import { loadGoogleMaps } from '../utils/googleMapsLoader';
+import { GoogleMapView } from './GoogleMapView';
+import { LeafletMapView } from './LeafletMapView';
 
 // Define props required by InteractiveMap
 interface InteractiveMapProps {
@@ -16,7 +18,12 @@ interface InteractiveMapProps {
   onClaimItem: (item: Item) => void; // Callback when user clicks 'Claim' or 'Found This!' in a popup
 }
 
-// Render interactive Leaflet campus radar map with custom markers, popups, and match vector lines
+// Google Maps browser key from the Vite environment (.env.local or project secret)
+const GOOGLE_MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+// Google browser keys start with "AIza" and are 39 characters long
+const KEY_FORMAT_OK = /^AIza[0-9A-Za-z_-]{35}$/.test(GOOGLE_MAPS_API_KEY);
+
+// Render the map area: Google Maps when a key is set, OpenStreetMap otherwise
 export const InteractiveMap: React.FC<InteractiveMapProps> = ({
   items,
   matches,
@@ -24,239 +31,89 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
   onSelectItem,
   onClaimItem,
 }) => {
-  // Ref attached to the underlying map container div
-  const mapContainerRef = useRef<HTMLDivElement>(null);
-  // Ref storing the singleton Leaflet Map instance across re-renders
-  const mapInstanceRef = useRef<L.Map | null>(null);
-  // Ref storing the LayerGroup for item pins so they can be cleared/redrawn cleanly
-  const markersLayerRef = useRef<L.LayerGroup | null>(null);
-  // Ref storing the LayerGroup for dashed AI match vector polylines
-  const linesLayerRef = useRef<L.LayerGroup | null>(null);
-
   // Local filter controlling which pin types appear on the map ('all', 'lost', or 'found')
   const [filterType, setFilterType] = useState<'all' | 'lost' | 'found'>('all');
   // Toggle controlling visibility of dashed indigo AI match vector lines
   const [showMatchLines, setShowMatchLines] = useState<boolean>(true);
+  // Incrementing counter that tells the active map to fly back to the campus overview
+  const [recenterToken, setRecenterToken] = useState<number>(0);
 
-  // Initialize the Leaflet map instance once on mount and clean up on unmount
+  // Which map engine to use: 'pending' while the Google script loads
+  const [engine, setEngine] = useState<'pending' | 'google' | 'leaflet'>(
+    KEY_FORMAT_OK ? 'pending' : 'leaflet'
+  );
+  // Reason shown to the user when Google Maps could not load
+  const [loadError, setLoadError] = useState<string>(
+    GOOGLE_MAPS_API_KEY && !KEY_FORMAT_OK ? 'the key format is not a Google Maps key' : ''
+  );
+  // Guard so the script is requested only once per mount cycle
+  const requestedRef = useRef(false);
+
+  // Load the Google Maps JavaScript API when a key is configured
   useEffect(() => {
-    // Abort if container DOM node isn't ready or map is already initialized
-    if (!mapContainerRef.current || mapInstanceRef.current) return;
+    if (!KEY_FORMAT_OK || requestedRef.current) return;
+    requestedRef.current = true;
+    let cancelled = false;
 
-    // Default geographic center (Stanford / Silicon Valley campus area)
-    const initialCenter: [number, number] = [37.4285, -122.1690];
-    // Instantiate Leaflet map with custom zoom control placement
-    const map = L.map(mapContainerRef.current, {
-      center: initialCenter,
-      zoom: 15,
-      zoomControl: false,
-    });
+    loadGoogleMaps(GOOGLE_MAPS_API_KEY)
+      .then(() => {
+        if (!cancelled) setEngine('google');
+      })
+      .catch((error: Error) => {
+        if (cancelled) return;
+        // Keep a working map on screen even when the key or billing is wrong
+        setLoadError(error.message);
+        setEngine('leaflet');
+      });
 
-    // Load clean CartoDB Voyager raster tiles over OpenStreetMap data
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-      attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
-      maxZoom: 19,
-    }).addTo(map);
-
-    // Mount zoom (+/-) controls in the bottom-right corner to avoid overlapping top filters
-    L.control.zoom({ position: 'bottomright' }).addTo(map);
-
-    // Create dedicated layer groups for pins and match vector lines
-    markersLayerRef.current = L.layerGroup().addTo(map);
-    linesLayerRef.current = L.layerGroup().addTo(map);
-    // Persist map instance reference
-    mapInstanceRef.current = map;
-
-    // Destroy Leaflet instance on component unmount to prevent memory leaks
     return () => {
-      map.remove();
-      mapInstanceRef.current = null;
+      cancelled = true;
     };
   }, []);
 
-  // Redraw pins, popups, and vector polylines whenever items, matches, filters, or selection change
-  useEffect(() => {
-    const map = mapInstanceRef.current;
-    const markersLayer = markersLayerRef.current;
-    const linesLayer = linesLayerRef.current;
-
-    // Ensure map and layer groups are initialized before mutating layers
-    if (!map || !markersLayer || !linesLayer) return;
-
-    // Clear previous markers and lines before re-rendering
-    markersLayer.clearLayers();
-    linesLayer.clearLayers();
-
-    // Filter items according to the active map pin type filter
-    const filteredItems = items.filter(item => {
-      if (filterType === 'lost') return item.type === 'lost';
-      if (filterType === 'found') return item.type === 'found';
-      return true;
-    });
-
-    // Plot a custom DivIcon marker and rich interactive popup for each filtered item
-    filteredItems.forEach(item => {
-      const isLost = item.type === 'lost';
-      const isSelected = selectedItem?.id === item.id;
-
-      // Build inline HTML string for the circular pin (? for lost, ✓ for found) + optional pulse ring
-      const markerHtml = `
-        <div style="position: relative; display: flex; align-items: center; justify-content: center;">
-          ${
-            isSelected
-              ? `<div style="position: absolute; width: 44px; height: 44px; border-radius: 9999px; background: ${
-                  isLost ? 'rgba(244, 63, 94, 0.35)' : 'rgba(16, 185, 129, 0.35)'
-                }; animation: pulse-ring 2s infinite;"></div>`
-              : ''
-          }
-          <div style="
-            width: ${isSelected ? '36px' : '28px'};
-            height: ${isSelected ? '36px' : '28px'};
-            border-radius: 9999px;
-            background-color: ${isLost ? '#f43f5e' : '#10b981'};
-            border: 2px solid white;
-            box-shadow: 0 4px 10px rgba(0,0,0,0.25);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: white;
-            font-size: 11px;
-            font-weight: 800;
-            transition: all 0.2s ease;
-          ">
-            ${isLost ? '?' : '✓'}
-          </div>
-        </div>
-      `;
-
-      // Wrap HTML markup in a Leaflet divIcon centered on the pin
-      const customIcon = L.divIcon({
-        className: 'custom-map-pin',
-        html: markerHtml,
-        iconSize: [36, 36],
-        iconAnchor: [18, 18],
-        popupAnchor: [0, -18],
-      });
-
-      // Instantiate marker at item's [lat, lng] coordinates
-      const marker = L.marker(item.coordinates, { icon: customIcon });
-
-      // Construct DOM element for the Leaflet popup card with action buttons
-      const popupContent = document.createElement('div');
-      popupContent.className = 'p-1 text-slate-800 font-sans';
-      popupContent.innerHTML = `
-        <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px;">
-          <span style="
-            font-size: 10px; 
-            font-weight: 700; 
-            padding: 2px 6px; 
-            border-radius: 4px; 
-            color: white; 
-            background: ${isLost ? '#f43f5e' : '#10b981'};
-            text-transform: uppercase;
-          ">
-            ${item.type}
-          </span>
-          <span style="font-size: 11px; font-weight: 600; color: #64748b;">${item.category}</span>
-        </div>
-        <div style="font-weight: 700; font-size: 13px; line-height: 1.2; margin-bottom: 4px;">
-          ${item.title}
-        </div>
-        <div style="font-size: 11px; color: #475569; margin-bottom: 6px;">
-          📍 ${item.locationName}
-        </div>
-        <div style="display: flex; gap: 4px; margin-top: 8px;">
-          <button id="popup-view-${item.id}" style="
-            flex: 1; 
-            background: #f1f5f9; 
-            color: #1e293b; 
-            border: 1px solid #cbd5e1; 
-            padding: 4px 8px; 
-            border-radius: 6px; 
-            font-size: 11px; 
-            font-weight: 600; 
-            cursor: pointer;
-          ">
-            View Details
-          </button>
-          <button id="popup-claim-${item.id}" style="
-            flex: 1; 
-            background: ${isLost ? '#10b981' : '#4f46e5'}; 
-            color: white; 
-            border: none; 
-            padding: 4px 8px; 
-            border-radius: 6px; 
-            font-size: 11px; 
-            font-weight: 600; 
-            cursor: pointer;
-          ">
-            ${isLost ? 'Found This!' : 'Claim'}
-          </button>
-        </div>
-      `;
-
-      // Bind popup DOM element to the marker
-      marker.bindPopup(popupContent, { maxWidth: 260 });
-
-      // Attach React click handlers once the popup DOM elements mount into Leaflet
-      marker.on('popupopen', () => {
-        const viewBtn = document.getElementById(`popup-view-${item.id}`);
-        const claimBtn = document.getElementById(`popup-claim-${item.id}`);
-        if (viewBtn) viewBtn.onclick = () => onSelectItem(item);
-        if (claimBtn) claimBtn.onclick = () => onClaimItem(item);
-      });
-
-      // Add marker to the markers layer group
-      marker.addTo(markersLayer);
-    });
-
-    // Draw dashed indigo polylines connecting matched pairs with >= 75% confidence
-    if (showMatchLines && matches.length > 0) {
-      matches
-        .filter(m => m.totalScore >= 75)
-        .forEach(match => {
-          // Endpoints connecting the lost item pin and found item pin
-          const latlngs: [number, number][] = [
-            match.lostItem.coordinates,
-            match.foundItem.coordinates,
-          ];
-
-          // Create dashed indigo polyline
-          const line = L.polyline(latlngs, {
-            color: '#6366f1',
-            weight: 3,
-            dashArray: '6, 8',
-            opacity: 0.8,
-          });
-
-          // Show match confidence and distance tooltip on hover
-          line.bindTooltip(
-            `⚡ ${match.totalScore}% Match (${match.breakdown.distanceKm} km apart)`,
-            { sticky: true, className: 'match-tooltip' }
-          );
-
-          // Add vector line to the lines layer group
-          line.addTo(linesLayer);
-        });
-    }
-
-    // Smoothly pan and zoom to selectedItem whenever selection updates
-    if (selectedItem) {
-      map.flyTo(selectedItem.coordinates, 16, { duration: 1.2 });
-    }
-  }, [items, matches, filterType, showMatchLines, selectedItem, onSelectItem, onClaimItem]);
-
-  // Reset camera viewport back to the default campus overview
-  const recenterMap = () => {
-    if (mapInstanceRef.current) {
-      mapInstanceRef.current.flyTo([37.4285, -122.1690], 15, { duration: 0.8 });
-    }
+  // Shared props passed to whichever map engine is active
+  const mapProps = {
+    items,
+    matches,
+    selectedItem,
+    onSelectItem,
+    onClaimItem,
+    filterType,
+    showMatchLines,
+    recenterToken,
   };
 
   return (
-    <div className="relative w-full h-[650px] rounded-2xl overflow-hidden border border-slate-200 shadow-md">
-      {/* Mount point for Leaflet map canvas */}
-      <div ref={mapContainerRef} className="w-full h-full" />
+    <div className="relative w-full h-[650px] rounded-2xl overflow-hidden border border-slate-200 shadow-md bg-slate-100">
+      {/* Active map canvas */}
+      {engine === 'google' && (
+        <GoogleMapView
+          {...mapProps}
+          onError={(message: string) => {
+            setLoadError(message);
+            setEngine('leaflet');
+          }}
+        />
+      )}
+      {engine === 'leaflet' && <LeafletMapView {...mapProps} />}
+
+      {/* Loading state while the Google Maps script downloads */}
+      {engine === 'pending' && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-slate-500">
+          <Loader2 className="w-6 h-6 animate-spin text-indigo-500" />
+          <span className="text-xs font-semibold">Loading Google Maps…</span>
+        </div>
+      )}
+
+      {/* Notice shown when Google Maps failed and the fallback map is active */}
+      {loadError && (
+        <div className="absolute bottom-16 left-4 z-10 max-w-sm flex items-start gap-2 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl px-3 py-2 shadow-md">
+          <TriangleAlert className="w-4 h-4 mt-0.5 shrink-0" />
+          <span className="text-[11px] font-medium leading-snug">
+            Google Maps did not load ({loadError}). Showing OpenStreetMap instead.
+          </span>
+        </div>
+      )}
 
       {/* Top-left floating filter & match-vector toolbar */}
       <div className="absolute top-4 left-4 z-10 flex flex-wrap items-center gap-2 bg-white/95 backdrop-blur-md p-2 rounded-xl border border-slate-200/80 shadow-lg">
@@ -321,7 +178,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
 
       {/* Top-right floating recenter camera button */}
       <button
-        onClick={recenterMap}
+        onClick={() => setRecenterToken(token => token + 1)}
         title="Reset Campus View"
         className="absolute top-4 right-4 z-10 bg-white/95 backdrop-blur-md p-2.5 rounded-xl border border-slate-200/80 shadow-lg text-slate-700 hover:text-indigo-600 hover:bg-white transition-all"
       >
@@ -341,6 +198,12 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         <div className="flex items-center gap-1.5">
           <span className="w-5 h-0.5 bg-indigo-500 border-t border-dashed"></span>
           <span className="font-semibold text-slate-800">AI Match Vector</span>
+        </div>
+        <div className="flex items-center gap-1.5 pl-2 border-l border-slate-200">
+          <MapPin className="w-3 h-3 text-slate-400" />
+          <span className="font-medium text-slate-500">
+            {engine === 'google' ? 'Google Maps' : 'OpenStreetMap'}
+          </span>
         </div>
       </div>
     </div>

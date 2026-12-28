@@ -18,7 +18,7 @@ Calculates an automated match probability score ($0-100\%$) across 4 dimensions:
 - **Temporal Alignment (10%)**: Chronological alignment and time-decay curves.
 
 ### 3. Interactive Geospatial Radar (`/components/InteractiveMap.tsx`)
-- Powered by **Google Maps JavaScript API** (`/components/GoogleMapView.tsx`) when `VITE_GOOGLE_MAPS_API_KEY` is set.
+- Powered by **Mappls (MapmyIndia) Web Maps JS** (`/components/MapplsMapView.tsx`) when `VITE_MAPPLS_API_KEY` is set.
 - Falls back to Leaflet & OpenStreetMap tiles (`/components/LeafletMapView.tsx`) when no key is set or the script fails.
 - **Rose Pins**: Lost items with loss radius.
 - **Emerald Pins**: Recovered items currently in safe custody.
@@ -55,16 +55,16 @@ npm run dev
 
 Open [http://localhost:5173](http://localhost:5173) in your browser.
 
-### Google Maps API key
-1. In Google Cloud Console create a project, enable **Maps JavaScript API** and billing.
-2. Create an API key and restrict it to your site's HTTP referrers.
-3. Copy `.env.example` to `.env.local` and set:
-```bash
-VITE_GOOGLE_MAPS_API_KEY=your_browser_key_here
-```
-4. Restart `npm run dev`. In Freebuff you can save the same name under Project settings → Secrets instead of a file.
+### Mappls API key
+1. Sign up or log in to the Mappls console at `https://auth.mappls.com/console`.
+2. Create a project and choose the **Cloud** platform.
+3. Open the project, go to **Credentials** and copy the **Static Key**.
+4. Go to **Whitelisting** and add this site's origin. For local testing add `localhost` and `127.0.0.1`.
+5. Restart `npm run dev`. In Freebuff, save the key under Project settings → Secrets as `VITE_MAPPLS_API_KEY`.
 
-The map always renders: without a valid key it shows the OpenStreetMap fallback with a short notice.
+The key is read from the project secret at build time. It is not hardcoded and is not committed.
+
+The map view uses Mappls Web Maps JS for the India map. Without a key, or when the key or its whitelist is wrong, it falls back to Leaflet with OpenStreetMap tiles and shows a clear note. Do not put a real key in `dist/`, `sites/` or any committed file.
 
 ### Building for Production
 ```bash
@@ -90,7 +90,7 @@ d:/lost application/
 │   │   ├── ItemDetailModal.tsx    # Comprehensive item view & custody details
 │   │   └── StatsBanner.tsx        # KPI metrics & recovery insights
 │   ├── data/
-│   │   └── mockData.ts            # High-fidelity realistic Stanford campus dataset
+│   │   └── mockData.ts            # High-fidelity realistic IISc Bengaluru campus dataset
 │   ├── types/
 │   │   └── index.ts               # Strict TypeScript definitions
 │   ├── utils/

@@ -1,11 +1,17 @@
-// Import React and useState for 3-step wizard navigation and form fields
-import React, { useState } from 'react';
+// Import React and hooks for 3-step wizard navigation, form fields, and the pin preview
+import React, { useEffect, useRef, useState } from 'react';
+// Import Leaflet for the small pin preview map in Step 2
+import L from 'leaflet';
 // Import domain types for Item, ItemAIMetadata, ItemType, and ItemCategory
 import { Item, ItemAIMetadata, ItemType, ItemCategory } from '../types';
 // Import ordered category options for the Step 1 dropdown
 import { CATEGORY_LIST } from '../data/mockData';
 // Import Multi-Modal AI Enrichment helper to compute embeddings, VLM attributes, and OCR IDs
 import { enrichItemWithAI } from '../utils/matchingEngine';
+// Import known places and helpers so a typed location sets the map coordinates
+import { KNOWN_PLACES, CAMPUS_LANDMARKS, resolveLocation, geocodeLocation, isInsideIndia, DEFAULT_MAP_CENTER } from '../utils/geo';
+// Import the full-screen map screen that lets the user pick the spot with a pin
+import { LocationPicker } from './LocationPicker';
 // Import wizard UI icons from lucide-react
 import { 
   X,            // Close modal icon
@@ -20,7 +26,8 @@ import {
   Lock,         // Private distinguishing mark icon
   Zap,          // Urgent 5km Priority Broadcast icon
   BrainCircuit, // Multi-modal AI extraction button icon
-  ScanText      // OCR preview chip icon
+  ScanText,     // OCR preview chip icon
+  LocateFixed   // Pick-on-map button icon
 } from 'lucide-react';
 
 // Define props required by ReportModal
@@ -43,16 +50,73 @@ const PRESET_IMAGES = [
   { label: 'Phone', url: 'https://images.unsplash.com/photo-1510557880182-3d4d3cba35a5?auto=format&fit=crop&w=800&q=80' },
 ];
 
-// Render the 3-step Lost & Found reporting wizard modal
+// Small read-only map in the report form that shows where the pin will land
+const LocationPinPreview: React.FC<{ coordinates: [number, number] }> = ({ coordinates }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const markerRef = useRef<L.Marker | null>(null);
+
+  // Create the preview map once when the box mounts
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+    const map = L.map(containerRef.current, {
+      center: coordinates,
+      zoom: 16,
+      zoomControl: false,
+      attributionControl: false,
+      dragging: false,
+      scrollWheelZoom: false,
+      doubleClickZoom: false,
+      boxZoom: false,
+      keyboard: false,
+      touchZoom: false,
+    });
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+    markerRef.current = L.marker(coordinates, {
+      icon: L.divIcon({
+        className: 'report-pin-preview',
+        html: '<div style="width:22px;height:22px;border-radius:9999px;background:#4f46e5;border:3px solid white;box-shadow:0 2px 6px rgba(0,0,0,0.35);"></div>',
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+      }),
+    }).addTo(map);
+    mapRef.current = map;
+    // Leaflet needs one size check after the modal lays out the box
+    const timer = window.setTimeout(() => map.invalidateSize(), 60);
+    return () => {
+      window.clearTimeout(timer);
+      map.remove();
+      mapRef.current = null;
+      markerRef.current = null;
+    };
+    // The map is created once. The effect below moves the pin.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Move the pin and re-center the preview when the coordinates change
+  useEffect(() => {
+    const map = mapRef.current;
+    const marker = markerRef.current;
+    if (!map || !marker) return;
+    marker.setLatLng(coordinates);
+    map.setView(coordinates, Math.max(map.getZoom(), 16), { animate: false });
+  }, [coordinates]);
+
+  // The outer box sets the height. The Leaflet container fills it.
+  return (
+    <div className="w-full h-36 rounded-lg overflow-hidden border border-slate-200">
+      <div ref={containerRef} className="w-full h-full" />
+    </div>
+  );
+};
+
+// Render the 3-step Lost & Found reporting wizard modal.
+// The parent mounts this component only while the wizard is open.
 export const ReportModal: React.FC<ReportModalProps> = ({
-  isOpen,
   onClose,
   defaultType,
   onSubmit,
 }) => {
-  // Do not mount modal DOM when closed
-  if (!isOpen) return null;
-
   // Step 1 state: lost vs found type, title, category, and event timestamp
   const [type, setType] = useState<ItemType>(defaultType);
   const [title, setTitle] = useState('');
@@ -60,7 +124,19 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   // Step 2 state: description, location landmark, default campus coordinates, photo URL, and tags
   const [description, setDescription] = useState('');
   const [locationName, setLocationName] = useState('');
-  const [coordinates, setCoordinates] = useState<[number, number]>([37.4285, -122.1690]);
+  const [coordinates, setCoordinates] = useState<[number, number]>(() => [...DEFAULT_MAP_CENTER]);
+  // Status of the pin for the typed place: idle, searching the map, found, not found, set by hand, or picked on the map
+  const [pinStatus, setPinStatus] = useState<'idle' | 'searching' | 'found' | 'notfound' | 'manual' | 'picked'>('idle');
+  // Name of the place the pin points at, when it differs from the typed text
+  const [pinLabel, setPinLabel] = useState<string | null>(null);
+  // True while the full-screen map picker is open
+  const [isPickerOpen, setIsPickerOpen] = useState(false);
+  // Known place name that the typed text matched, when it differs from the typed text
+  const localLabelRef = useRef<string | null>(null);
+  // Numbers each place lookup, so an older reply cannot move the pin
+  const locateSeqRef = useRef(0);
+  const locateTimerRef = useRef(0);
+  const locateAbortRef = useRef<AbortController | null>(null);
   const [date, setDate] = useState(new Date().toISOString().slice(0, 16));
   const [imageUrl, setImageUrl] = useState(PRESET_IMAGES[0].url);
   const [tagsInput, setTagsInput] = useState('');
@@ -80,6 +156,72 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   const [step, setStep] = useState<1 | 2 | 3>(1);
   // Preview of extracted Multi-Modal AI metadata (4 methods) shown in Step 2
   const [aiPreview, setAiPreview] = useState<ItemAIMetadata | null>(null);
+
+  // Stop a pending place lookup when the wizard unmounts
+  useEffect(() => () => {
+    window.clearTimeout(locateTimerRef.current);
+    locateAbortRef.current?.abort();
+  }, []);
+
+  // Point the pin at the typed place: known places at once, other places by map search
+  const handleLocationChange = (value: string) => {
+    setLocationName(value);
+    const seq = ++locateSeqRef.current;
+    window.clearTimeout(locateTimerRef.current);
+    locateAbortRef.current?.abort();
+    locateAbortRef.current = null;
+    localLabelRef.current = null;
+
+    const local = resolveLocation(value);
+    if (local) {
+      setCoordinates(local.coordinates);
+      setPinLabel(local.label);
+      setPinStatus('found');
+      localLabelRef.current = local.label.toLowerCase() !== value.trim().toLowerCase() ? local.label : null;
+      return;
+    }
+    setPinLabel(null);
+    if (value.trim().length < 3) {
+      setPinStatus('idle');
+      return;
+    }
+    setPinStatus('searching');
+    // Wait for a pause in typing, then search the map for the place name
+    locateTimerRef.current = window.setTimeout(async () => {
+      const controller = new AbortController();
+      locateAbortRef.current = controller;
+      const found = await geocodeLocation(value, controller.signal);
+      if (seq !== locateSeqRef.current) return;
+      if (found) {
+        setCoordinates(found.coordinates);
+        setPinLabel(found.label);
+        setPinStatus('found');
+      } else {
+        setPinLabel(null);
+        setPinStatus('notfound');
+      }
+    }, 600);
+  };
+
+  // Use the spot chosen on the full-screen map picker
+  const handlePickOnMap = (picked: { coordinates: [number, number]; name: string }) => {
+    // Stop any typed-place lookup so it cannot move the pin later
+    ++locateSeqRef.current;
+    window.clearTimeout(locateTimerRef.current);
+    locateAbortRef.current?.abort();
+    locateAbortRef.current = null;
+    localLabelRef.current = null;
+    setCoordinates(picked.coordinates);
+    setLocationName(picked.name);
+    setPinLabel(picked.name);
+    setPinStatus('picked');
+    setIsPickerOpen(false);
+  };
+
+  // True when the pin coordinates sit inside India, the area of the map
+  const pinInsideIndia = isInsideIndia(coordinates);
+  // True when the pin is set: a matched place, typed coordinates, or the map picker
+  const pinReady = pinStatus === 'found' || pinStatus === 'manual' || pinStatus === 'picked';
 
   // Run all 4 AI extraction methods live on current form values
   const handleRunAIExtract = () => {
@@ -108,12 +250,17 @@ export const ReportModal: React.FC<ReportModalProps> = ({
       .map(t => t.trim().toLowerCase())
       .filter(t => t.length > 0);
 
+    // Add the matched known place name when it differs from the typed text
+    const typedLocation = locationName.trim();
+    const localLabel = pinStatus === 'found' ? localLabelRef.current : null;
+    const locationText = localLabel ? `${typedLocation} (${localLabel})` : typedLocation;
+
     const basePayload = {
       type,
       title,
       category,
       description,
-      locationName: locationName || 'Campus Central Area',
+      locationName: locationText || 'IISc Campus Central Area',
       coordinates,
       date: new Date(date).toISOString(),
       imageUrl: imageUrl || PRESET_IMAGES[0].url,
@@ -327,20 +474,118 @@ export const ReportModal: React.FC<ReportModalProps> = ({
 
               {/* Location Landmark Input */}
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Specific Location / Landmark *
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label htmlFor="report-location" className="block text-xs font-semibold text-slate-700">
+                    Specific Location / Landmark *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setIsPickerOpen(true)}
+                    className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 flex items-center gap-1"
+                  >
+                    <LocateFixed className="w-3.5 h-3.5" />
+                    Pick on map
+                  </button>
+                </div>
                 <div className="relative">
                   <MapPin className="w-4 h-4 text-rose-500 absolute left-3 top-2.5" />
                   <input
+                    id="report-location"
                     type="text"
                     required
+                    list="known-places-list"
                     value={locationName}
-                    onChange={(e) => setLocationName(e.target.value)}
-                    placeholder="e.g. Green Library 2nd Floor Quiet Study, Gym Lobby..."
+                    onChange={(e) => handleLocationChange(e.target.value)}
+                    placeholder="e.g. JRD Tata Memorial Library 2nd Floor, Gymkhana Lobby..."
                     className="w-full text-xs pl-9 pr-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                   />
+                  <datalist id="known-places-list">
+                    {[...KNOWN_PLACES, ...CAMPUS_LANDMARKS].map(place => (
+                      <option key={place.name} value={place.name} />
+                    ))}
+                  </datalist>
                 </div>
+                <p
+                  aria-live="polite"
+                  className={`text-[11px] mt-1 ${
+                    pinStatus === 'notfound'
+                      ? 'text-rose-600'
+                      : pinStatus === 'found' || pinStatus === 'picked'
+                        ? 'text-emerald-700'
+                        : pinStatus === 'searching'
+                          ? 'text-indigo-600'
+                          : 'text-slate-500'
+                  }`}
+                >
+                  {pinStatus === 'searching' && 'Looking up this place on the map...'}
+                  {(pinStatus === 'found' || pinStatus === 'picked') &&
+                    `Pin set: ${pinLabel} (${coordinates[0].toFixed(4)}, ${coordinates[1].toFixed(4)})`}
+                  {pinStatus === 'notfound' &&
+                    'No map match for this name. Add a city name, pick the spot on the map, or enter coordinates.'}
+                  {pinStatus === 'manual' && 'Pin set from the coordinates below.'}
+                  {pinStatus === 'idle' && 'Type a shop, college, area, or road name. The pin moves to the place you enter.'}
+                </p>
+              </div>
+
+              {/* Coordinates used to track the item on the map */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Map Coordinates (latitude, longitude)
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="-90"
+                    max="90"
+                    required
+                    value={coordinates[0]}
+                    onChange={(e) => {
+                      setCoordinates([Number(e.target.value), coordinates[1]]);
+                      setPinLabel(null);
+                      setPinStatus('manual');
+                    }}
+                    placeholder="Latitude"
+                    className="w-full text-xs p-2 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white"
+                  />
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="-180"
+                    max="180"
+                    required
+                    value={coordinates[1]}
+                    onChange={(e) => {
+                      setCoordinates([coordinates[0], Number(e.target.value)]);
+                      setPinLabel(null);
+                      setPinStatus('manual');
+                    }}
+                    placeholder="Longitude"
+                    className="w-full text-xs p-2 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  These coordinates place the item on the map and feed the distance score.
+                </p>
+                {pinInsideIndia ? (
+                  <div className="relative mt-2">
+                    <LocationPinPreview coordinates={coordinates} />
+                    <button
+                      type="button"
+                      onClick={() => setIsPickerOpen(true)}
+                      aria-label="Open the large map to pick the location"
+                      className="absolute inset-0 z-10 rounded-lg group"
+                    >
+                      <span className="absolute bottom-1.5 right-1.5 bg-white/95 text-indigo-700 text-[10px] font-bold px-2 py-0.5 rounded-md border border-slate-200 shadow-xs group-hover:bg-indigo-600 group-hover:text-white transition-colors">
+                        Tap to pick on the map
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-[11px] font-semibold text-rose-600 mt-1">
+                    The pin must be inside India. Pick a place in India or enter coordinates inside India.
+                  </p>
+                )}
               </div>
 
               {/* Comma-Separated Search Tags Input */}
@@ -426,7 +671,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!description || !locationName}
+                  disabled={!description || !locationName.trim() || !pinInsideIndia || !pinReady}
                   onClick={() => setStep(3)}
                   className="px-5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-sm disabled:opacity-50 transition-all"
                 >
@@ -594,6 +839,16 @@ export const ReportModal: React.FC<ReportModalProps> = ({
           )}
 
         </form>
+
+        {/* Full-screen map picker, shown above the report wizard */}
+        {isPickerOpen && (
+          <LocationPicker
+            initialCoordinates={pinInsideIndia ? coordinates : DEFAULT_MAP_CENTER}
+            initialName={locationName}
+            onPick={handlePickOnMap}
+            onClose={() => setIsPickerOpen(false)}
+          />
+        )}
 
       </div>
     </div>

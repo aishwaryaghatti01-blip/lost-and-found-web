@@ -1,11 +1,13 @@
 // Import React core and hooks for state management, lifecycle effects, and memoized calculations
 import React, { useState, useEffect, useMemo } from 'react';
 // Import domain types for items, claims, item types, categories, and match results
-import { Item, Claim, ItemType, ItemCategory, MatchResult } from './types';
+import { Item, Claim, ItemType } from './types';
 // Import initial seed items, initial seed claims, and category filter constants
 import { INITIAL_ITEMS, INITIAL_CLAIMS, CATEGORY_LIST } from './data/mockData';
 // Import smart matching engine and AI enrichment pipeline
 import { enrichItemWithAI, generateAllMatches } from './utils/matchingEngine';
+// Helpers for place names, coordinates, and item ids
+import { createReportId, INDIA_BOUNDS, clampToIndia } from './utils/geo';
 // Import top sticky navigation bar component
 import { Navbar } from './components/Navbar';
 // Import reusable item summary card component
@@ -32,30 +34,61 @@ import confetti from 'canvas-confetti';
 // Import vector icons from lucide-react for UI controls and visual indicators
 import { 
   Search,           // Search bar and empty-state icon
-  Filter,           // Filter indicator icon
   Sparkles,         // AI matching & toast accent icon
   RotateCcw,        // Reset demo dataset button icon
   MapPin,           // Map radar header icon
-  ShieldCheck,      // Verification badge icon
-  CheckCircle2,     // Success status icon
   Radio,            // Pulsing beacon icon for lost reporting
   PlusCircle,       // Add item icon for found reporting
-  SlidersHorizontal,// Settings/filter icon
   DollarSign        // Pricing & reward icon
 } from 'lucide-react';
+
+// localStorage keys. The v2 suffix retires the old US demo dataset, so the
+// new Bengaluru demo seed loads instead of the saved old items and claims.
+const ITEMS_STORAGE_KEY = 'traceback_items_v2';
+const CLAIMS_STORAGE_KEY = 'traceback_claims_v2';
+
+// Read the saved items. Saved items outside India come from the older US demo
+// seed, so they are dropped and the Bengaluru seed is used instead.
+function loadStoredItems(): Item[] | null {
+  try {
+    const saved = localStorage.getItem(ITEMS_STORAGE_KEY);
+    if (!saved) return null;
+    const parsed = JSON.parse(saved) as Item[];
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const [[south, west], [north, east]] = INDIA_BOUNDS;
+    const allInIndia = parsed.every(item =>
+      Array.isArray(item.coordinates) &&
+      item.coordinates[0] >= south && item.coordinates[0] <= north &&
+      item.coordinates[1] >= west && item.coordinates[1] <= east
+    );
+    return allInIndia ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// Read the saved claims, or null when nothing valid is saved
+function loadStoredClaims(): Claim[] | null {
+  try {
+    const saved = localStorage.getItem(CLAIMS_STORAGE_KEY);
+    if (!saved) return null;
+    const parsed = JSON.parse(saved) as Claim[];
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 // Define the root App component orchestrating global state, views, and modals
 export const App: React.FC = () => {
   // Initialize items state from localStorage if available, otherwise fall back to INITIAL_ITEMS
-  const [items, setItems] = useState<Item[]>(() => {
-    const saved = localStorage.getItem('traceback_items');
-    return saved ? JSON.parse(saved) : INITIAL_ITEMS;
-  });
+  const [items, setItems] = useState<Item[]>(() => loadStoredItems() ?? INITIAL_ITEMS);
 
-  // Initialize claims state from localStorage if available, otherwise fall back to INITIAL_CLAIMS
+  // Initialize claims state from localStorage when items are saved too, otherwise use the seed claims
   const [claims, setClaims] = useState<Claim[]>(() => {
-    const saved = localStorage.getItem('traceback_claims');
-    return saved ? JSON.parse(saved) : INITIAL_CLAIMS;
+    const savedItems = loadStoredItems();
+    const savedClaims = loadStoredClaims();
+    return savedItems && savedClaims ? savedClaims : INITIAL_CLAIMS;
   });
 
   // Track which primary view tab is currently active ('feed', 'map', 'matches', 'claims', or 'stats')
@@ -70,6 +103,8 @@ export const App: React.FC = () => {
 
   // Track item currently opened in ItemDetailModal (or centered on InteractiveMap)
   const [selectedItem, setSelectedItem] = useState<Item | null>(null);
+  // Ids of items reported during this page view. They get a blue map marker and a short list.
+  const [reportedItemIds, setReportedItemIds] = useState<string[]>([]);
   // Track item currently being claimed in ClaimModal
   const [claimingItem, setClaimingItem] = useState<Item | null>(null);
   // Track visibility of the 3-step ReportModal wizard
@@ -103,12 +138,12 @@ export const App: React.FC = () => {
 
   // Persist items array to localStorage whenever items change
   useEffect(() => {
-    localStorage.setItem('traceback_items', JSON.stringify(items));
+    localStorage.setItem(ITEMS_STORAGE_KEY, JSON.stringify(items));
   }, [items]);
 
   // Persist claims array to localStorage whenever claims change
   useEffect(() => {
-    localStorage.setItem('traceback_claims', JSON.stringify(claims));
+    localStorage.setItem(CLAIMS_STORAGE_KEY, JSON.stringify(claims));
   }, [claims]);
 
   // Recompute sorted AI match pairs only when the items array changes
@@ -153,16 +188,24 @@ export const App: React.FC = () => {
 
   // Create a new Item record enriched with Multi-Modal AI metadata, prepend it to state, and notify the user
   const handleCreateItem = (newItemData: Omit<Item, 'id' | 'createdAt' | 'status'>) => {
+    // Use the form coordinates. They come from a known place, a map search, the
+    // map picker, or the coordinates typed by the user. Keep them inside India.
+    const coordinates: [number, number] = clampToIndia([...newItemData.coordinates] as [number, number]);
+    const locationText = (newItemData.locationName ?? '').trim() || 'IISc Campus Central Area';
+
     const newItem: Item = {
       ...newItemData,
-      id: `item-${Date.now()}`,
+      id: createReportId(),
+      locationName: locationText,
+      coordinates,
       status: 'open',
       aiMetadata: newItemData.aiMetadata ?? enrichItemWithAI(newItemData),
       createdAt: new Date().toISOString(),
     };
 
     setItems((prev) => [newItem, ...prev]);
-    showToast(`✓ Reported "${newItem.title}"! 4-Stage Multi-Modal AI Radar scanning for matches.`);
+    setReportedItemIds((prev) => [newItem.id, ...prev]);
+    showToast(`✓ Reported "${newItem.title}" at ${newItem.locationName}! The pin is on the map now.`);
   };
 
   // Create a new Claim with a random VERIFY-XXXX handover PIN and mark the item claim_pending
@@ -230,8 +273,8 @@ export const App: React.FC = () => {
     if (window.confirm('Reset all items and claims back to original demonstration data?')) {
       setItems(INITIAL_ITEMS);
       setClaims(INITIAL_CLAIMS);
-      localStorage.removeItem('traceback_items');
-      localStorage.removeItem('traceback_claims');
+      localStorage.removeItem(ITEMS_STORAGE_KEY);
+      localStorage.removeItem(CLAIMS_STORAGE_KEY);
       showToast('Reset to original demonstration data.');
     }
   };
@@ -444,6 +487,8 @@ export const App: React.FC = () => {
               selectedItem={selectedItem}
               onSelectItem={(it) => setSelectedItem(it)}
               onClaimItem={(it) => setClaimingItem(it)}
+              reportedItemIds={reportedItemIds}
+              onFocusReportedItem={(id) => setSelectedItem(items.find(i => i.id === id) ?? null)}
             />
           </div>
         )}
@@ -505,13 +550,15 @@ export const App: React.FC = () => {
 
       {/* MODALS */}
 
-      {/* 3-step Lost & Found Report Wizard Modal */}
-      <ReportModal
-        isOpen={isReportModalOpen}
-        onClose={() => setIsReportModalOpen(false)}
-        defaultType={reportDefaultType}
-        onSubmit={handleCreateItem}
-      />
+      {/* 3-step Lost & Found Report Wizard Modal. It mounts only while open. */}
+      {isReportModalOpen && (
+        <ReportModal
+          isOpen={isReportModalOpen}
+          onClose={() => setIsReportModalOpen(false)}
+          defaultType={reportDefaultType}
+          onSubmit={handleCreateItem}
+        />
+      )}
 
       {/* Ownership Verification Claim Submission Modal */}
       <ClaimModal
